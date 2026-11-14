@@ -135,7 +135,9 @@ export const BookViewer: React.FC<BookViewerProps> = ({ projectId, volumeId, onB
   const chapterHtml = React.useMemo(() => {
     if (!chapterHtmlRaw) return null
 
-    const sanitizedHtml = chapterHtmlRaw.replace(/<script([^>]*)\/>/gi, '<script$1></script>');
+    const sanitizedHtml = chapterHtmlRaw.replace(/<script([^>]*)\/>/gi, '<script$1></script>')
+      .replace(/<title([^>]*)\/>/gi, '<title$1></title>')
+      .replace(/<link([^>]*)\/>/gi, '<link$1></link>');
     if (!isDark) return sanitizedHtml
 
     const darkModeCss = `<style>
