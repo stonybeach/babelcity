@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react'
-import { Save, X, Plus, Trash2, Copy } from 'lucide-react'
+import { Save, Plus, Trash2, Copy } from 'lucide-react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { glossary as glossaryApi, projects as projectsApi } from '../services/api'
 import { AgGridReact } from 'ag-grid-react'
@@ -11,6 +11,16 @@ interface GlossaryEditorProps {
   projectId: string
   onBack: () => void
 }
+
+const createRow = (term = '', translated_name = '', type = '', gender = '') => ({
+  _id: crypto.randomUUID(),
+  term,
+  translated_name,
+  type,
+  gender,
+})
+
+const getRowId = (params: any) => params.data._id
 
 export const GlossaryEditor: React.FC<GlossaryEditorProps> = ({ projectId, onBack }) => {
   const { t } = useI18n()
@@ -44,13 +54,16 @@ export const GlossaryEditor: React.FC<GlossaryEditorProps> = ({ projectId, onBac
 
   React.useEffect(() => {
     if (glossaryData?.glossary) {
-      const rows = Object.entries(glossaryData.glossary).map(([term, info]: [string, any]) => ({
-        term,
-        translated_name: info?.translated_name || '',
-        type: info?.type || '',
-        gender: info?.gender || '',
-      }))
-      setRowData(rows)
+      setRowData(prev => {
+        const idByTerm = new Map(prev.map(row => [row.term, row._id]))
+        return Object.entries(glossaryData.glossary).map(([term, info]: [string, any]) => ({
+          _id: idByTerm.get(term) ?? crypto.randomUUID(),
+          term,
+          translated_name: info?.translated_name || '',
+          type: info?.type || '',
+          gender: info?.gender || '',
+        }))
+      })
     }
   }, [glossaryData])
 
@@ -84,7 +97,7 @@ export const GlossaryEditor: React.FC<GlossaryEditorProps> = ({ projectId, onBac
   }
 
   const addRow = () => {
-    const newRow = { term: '', translated_name: '', type: '', gender: '' }
+    const newRow = createRow()
     newRowRef.current = newRow
     setRowData(prev => [...prev, newRow])
     setUnsaved(true)
@@ -99,7 +112,7 @@ export const GlossaryEditor: React.FC<GlossaryEditorProps> = ({ projectId, onBac
     }
   }
 
-  const onCellChanged = (event: any) => {
+  const onCellChanged = () => {
     setUnsaved(true)
   }
 
@@ -169,6 +182,7 @@ export const GlossaryEditor: React.FC<GlossaryEditorProps> = ({ projectId, onBac
             <AgGridReact
               rowData={rowData}
               columnDefs={columnDefs}
+              getRowId={getRowId}
               onGridReady={params => setGridApi(params.api)}
               onCellEditingStopped={onCellChanged}
               defaultColDef={{ resizable: true, sortable: true, filter: true }}

@@ -35,19 +35,24 @@ def _resolve_href(base_href, href):
     return os.path.normpath(os.path.join(base_dir, href)).replace("\\", "/")
 
 
-def get_epub_metadata(zip_file):
-    """Parse content.opf from zipfile to extract spine order, TOC, and manifest."""
-    # Find container.xml
-    container_path = "META-INF/container.xml"
-    container_xml = _parse_xml_bytes(zip_file.read(container_path))
-    # Container namespace
+def get_opf_path_from_container(container_bytes):
+    """Parse container.xml bytes and return the OPF rootfile full-path.
+
+    Returns None if no rootfile with a full-path is found.
+    """
+    container_xml = _parse_xml_bytes(container_bytes)
     ns = {"container": "urn:oasis:names:tc:opendocument:xmlns:container"}
     rootfiles = container_xml.findall(".//container:rootfile", ns)
-    opf_path = None
     for rf in rootfiles:
-        opf_path = rf.get("full-path")
-        break
+        full_path = rf.get("full-path")
+        if full_path:
+            return full_path
+    return None
 
+
+def get_epub_metadata(zip_file):
+    """Parse content.opf from zipfile to extract spine order, TOC, and manifest."""
+    opf_path = get_opf_path_from_container(zip_file.read("META-INF/container.xml"))
     if not opf_path:
         raise ValueError("Could not find content.opf in EPUB")
 
@@ -248,10 +253,80 @@ def import_epub(volume_id, file_bytes, session):
     return created_ids
 
 
+def find_opf_item(session, volume_id):
+    """Find the OPF FileItem for a volume by resolving META-INF/container.xml.
+
+    Uses the same rootfile lookup as get_epub_metadata, replayed against the
+    stored container.xml FileItem content.
+
+    Returns the FileItem, or None if container.xml is absent, unparseable,
+    or the resolved path has no matching non-obsolete FileItem.
+    """
+    from .models import FileItem
+
+    container = session.query(FileItem).filter_by(
+        volume_id=volume_id,
+        full_path="META-INF/container.xml",
+        obsolete=False,
+    ).first()
+    if not container:
+        return None
+
+    try:
+        opf_path = get_opf_path_from_container(zlib.decompress(container.content))
+    except Exception:
+        return None
+    if not opf_path:
+        return None
+
+    opf_path = os.path.normpath(opf_path).replace("\\", "/")
+    return session.query(FileItem).filter_by(
+        volume_id=volume_id,
+        full_path=opf_path,
+        obsolete=False,
+    ).first()
+
+
+def update_opf_metadata(opf_bytes, language=None, title=None):
+    """Update dc:language and dc:title in an OPF file, adding them under
+    <metadata> if absent. Same location in EPUB 2 and EPUB 3.
+
+    Returns serialized OPF bytes.
+    """
+    if language is None and title is None:
+        return opf_bytes
+
+    root = _parse_xml_bytes(opf_bytes)
+    metadata_list = root.xpath('//*[local-name()="metadata"]')
+    if not metadata_list:
+        raise ValueError("OPF file has no <metadata> element")
+    metadata = metadata_list[0]
+
+    dc_ns = NSMAP["dc"]
+
+    def _set_dc_element(tag, value, position):
+        existing = metadata.xpath(f'*[local-name()="{tag}"]')
+        if existing:
+            existing[0].text = value
+        else:
+            new_el = lxml_etree.Element(f"{{{dc_ns}}}{tag}", nsmap={"dc": dc_ns})
+            new_el.text = value
+            metadata.insert(position, new_el)
+
+    if title is not None:
+        _set_dc_element("title", title, 0)
+    if language is not None:
+        lang_position = 1 if title is not None else 0
+        _set_dc_element("language", language, lang_position)
+
+    return lxml_etree.tostring(root, xml_declaration=True, encoding="utf-8")
+
+
 def export_epub(volume_id, model_type, qa_round, session):
     """Build EPUB bytes for download.
 
-    Fallback: (model_type, qa_round) -> (model_type, 0) -> original File_Item.
+    Fallback for all item types (incl. Resource/OPF translations):
+    (model_type, qa_round) -> (model_type, 0) -> original FileItem.
     """
     from .models import FileItem, ItemTranslation, BookVolume
 
@@ -282,27 +357,22 @@ def export_epub(volume_id, model_type, qa_round, session):
         zout.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
 
         for item in items:
-            raw_content = None
+            # Try translation at target QA round (applies to all item types,
+            # including the OPF Resource metadata translation)
+            translation = session.query(ItemTranslation).filter_by(
+                item_id=item.id, model_type=model_type, qa_round=qa_round
+            ).first()
 
-            if item.item_type in ("Chapter", "Nav"):
-                # Try translation at target QA round
+            if not translation:
+                # Fallback to QA round 0
                 translation = session.query(ItemTranslation).filter_by(
-                    item_id=item.id, model_type=model_type, qa_round=qa_round
+                    item_id=item.id, model_type=model_type, qa_round=0
                 ).first()
 
-                if not translation:
-                    # Fallback to QA round 0
-                    translation = session.query(ItemTranslation).filter_by(
-                        item_id=item.id, model_type=model_type, qa_round=0
-                    ).first()
-
-                if translation:
-                    raw_content = zlib.decompress(translation.content)
-                else:
-                    # Fallback to original
-                    raw_content = zlib.decompress(item.content)
+            if translation:
+                raw_content = zlib.decompress(translation.content)
             else:
-                # Resource: use original
+                # Fallback to original
                 raw_content = zlib.decompress(item.content)
 
             zout.writestr(item.full_path, raw_content)

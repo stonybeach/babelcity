@@ -276,6 +276,68 @@ def _translate_nav_items(
             )
 
 
+def _update_opf_metadata_item(
+    session,
+    volume_id: str,
+    project: Project,
+    llm_config: Dict[str, Any],
+    model_type: str,
+) -> None:
+    """Create/update an ItemTranslation for the volume's OPF file with an
+    updated dc:language and dc:title.
+
+    Rules:
+        - Generic projects: skip entirely.
+        - traditional_chinese True: dc:language "zh-TW", title converted via
+          OpenCC s2hk (project convention for Traditional Chinese).
+        - Otherwise (Light Novel / Web Novel): dc:language "zh-CN", title
+          converted via OpenCC t2s.
+        - Title: volume.target_volume_title, else "<project_name> <volume_number>".
+    Always derived from the original OPF content, so it is idempotent.
+    """
+    from .epub_handler import find_opf_item, update_opf_metadata
+
+    if llm_config.get("generic"):
+        return
+
+    if llm_config.get("traditional_chinese"):
+        language = "zh-TW"
+        opencc_config = "s2hk"
+    else:
+        language = "zh-CN"
+        opencc_config = "t2s"
+
+    volume = session.query(BookVolume).filter_by(id=volume_id).first()
+    if not volume:
+        print(f"      [!] Volume {volume_id} not found; skipping OPF metadata update")
+        return
+
+    raw_title = volume.target_volume_title or f"{project.project_name} {volume.volume_number}"
+    title = raw_title
+    try:
+        import opencc
+        title = opencc.OpenCC(opencc_config).convert(raw_title)
+    except Exception as e:
+        print(f"      [!] OpenCC conversion failed for OPF dc:title: {e}")
+
+    opf_item = find_opf_item(session, volume_id)
+    if not opf_item:
+        print(f"      [!] Could not resolve OPF via container.xml for volume {volume_id}; skipping OPF metadata update")
+        return
+
+    updated_opf = update_opf_metadata(
+        zlib.decompress(opf_item.content), language=language, title=title
+    )
+    save_or_update_translation(
+        session=session,
+        item_id=opf_item.id,
+        model_type=model_type,
+        qa_round=0,
+        content=_compress_content(updated_opf),
+        qa_model=None,
+    )
+
+
 def _inject_project_language_context(llm_config: Dict[str, Any], project: Project, config: TaskDefinition) -> None:
     """Inject project language context into a normalized llm_config.
 
@@ -505,6 +567,15 @@ def execute_translation_job(job, progress_callback, should_stop_callback=None, s
         qa_model=None,
         heading_map=aggregated_heading_map,
         should_stop_callback=should_stop_callback,
+    )
+
+    # Update OPF dc:language / dc:title metadata translation
+    _update_opf_metadata_item(
+        session=session,
+        volume_id=job.volume_id,
+        project=project,
+        llm_config=llm_config,
+        model_type=model_type,
     )
 
 
