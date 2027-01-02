@@ -93,7 +93,7 @@ JA_TO_ZH_PROMPTS: Dict[str, str] = {
     ),
     "glossary_user": (
         "日文文本片段:\n$text_chunk\n\n"
-        "Output Format Sample: {\"日文原名\": {\"translated_name\": \"中文名\", \"type\": \"人名/地名\", \"gender\": \"男/女/未知\"}}\n"
+        "Output Format Sample: {\"日文原名\": {\"translated_name\": \"中文名\", \"type\": \"人名/地名/技能/其他等\", \"gender\": \"男/女/未知\"}}\n"
     ),
     "qa_system": (
         "你是一位极度严格的轻小说校对编辑。\n"

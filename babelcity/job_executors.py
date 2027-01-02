@@ -582,7 +582,7 @@ def execute_translation_job(job, progress_callback, should_stop_callback=None, s
 def execute_qa_job(job, progress_callback, should_stop_callback=None, session=None, project=None, config=None, llm_config=None, glossary=None):
     """Execute QA job with multi-pass correction and multi-threading support.
     session/project/config/llm_config/glossary are preloaded by execute_job."""
-    from .qa_processor import process_qa_document, run_qa_on_chapters
+    from .qa_processor import process_qa_document
 
     qa_config = llm_config
 
@@ -590,6 +590,7 @@ def execute_qa_job(job, progress_callback, should_stop_callback=None, session=No
     num_passes = job.params.get("num_passes", 1)
     translation_model_type = job.params.get("translation_model_type", "")
     threads = config.threads or 1
+    resume = job.params.get("resume", True)
 
     # Get total chapters for progress tracking
     initial_translations = (
@@ -642,21 +643,50 @@ def execute_qa_job(job, progress_callback, should_stop_callback=None, session=No
             print(f"      [!] No translations found for qa_round {prev_round}. Skipping pass {pass_idx}.")
             continue
 
-        # Prepare chapter items for QA (decompression happens inside the worker)
-        chapter_items = []
-        for trans in prev_translations:
-            chapter_items.append((trans.item_id, trans.content))
+        qa_model_name = config.model_type or config.config_name
+        aggregated_heading_map = {}
 
-        total = len(chapter_items)
-        results = []
+        def persist(item_id, modified_xml, heading_map, start_time):
+            """Save one QA result immediately so the viewer can read it live."""
+            if modified_xml:
+                with get_session() as save_session:
+                    save_or_update_translation(
+                        session=save_session,
+                        item_id=item_id,
+                        model_type=translation_model_type,
+                        qa_round=qa_round,
+                        content=_compress_content(modified_xml),
+                        qa_model=qa_model_name,
+                        start_time=start_time,
+                    )
+            if heading_map:
+                aggregated_heading_map.update(heading_map)
+
+        # Prepare chapter items for QA (decompression happens inside the worker);
+        # on resume, skip items already QA'd at this round but count them for progress
+        if resume:
+            done_item_ids = {
+                it.item_id for it in session.query(ItemTranslation).filter_by(
+                    model_type=translation_model_type,
+                    qa_round=qa_round,
+                    status=True,
+                ).all()
+            }
+        else:
+            done_item_ids = set()
+
+        chapter_items = []
         processed = 0
+        for trans in prev_translations:
+            if trans.item_id in done_item_ids:
+                processed += 1
+            else:
+                chapter_items.append((trans.item_id, trans.content))
+        progress_callback(pass_idx * total_chapters + processed, num_passes * total_chapters)
 
         if threads > 1:
-            # Multi-threaded QA
+            # Multi-threaded QA; results persist as soon as each future completes
             from concurrent.futures import ThreadPoolExecutor, as_completed
-            import threading
-
-            counter_lock = threading.Lock()
 
             with ThreadPoolExecutor(max_workers=threads) as executor:
                 futures = {
@@ -667,17 +697,14 @@ def execute_qa_job(job, progress_callback, should_stop_callback=None, session=No
                     if should_stop_callback and should_stop_callback():
                         raise JobPausedException("Job queue paused during QA")
                     try:
-                        result = future.result()
-                        results.append(result)
+                        persist(*future.result())
                     except JobPausedException:
                         raise
                     except Exception as e:
                         item_id, _ = futures[future]
                         print(f"Error processing item {item_id}: {e}")
-                        results.append((item_id, None, {}, None))
 
-                    with counter_lock:
-                        processed += 1
+                    processed += 1
                     progress_callback(pass_idx * total_chapters + processed, num_passes * total_chapters)
         else:
             # Single-threaded QA
@@ -685,33 +712,14 @@ def execute_qa_job(job, progress_callback, should_stop_callback=None, session=No
                 if should_stop_callback and should_stop_callback():
                     raise JobPausedException("Job queue paused during QA")
                 try:
-                    results.append(process_single(item))
+                    persist(*process_single(item))
                 except JobPausedException:
                     raise
                 except Exception as e:
                     item_id, _ = item
                     print(f"Error processing item {item_id}: {e}")
-                    results.append((item_id, None, {}, None))
                 processed += 1
                 progress_callback(pass_idx * total_chapters + processed, num_passes * total_chapters)
-
-        # Save QA results & aggregate heading maps
-        qa_model_name = config.model_type or config.config_name
-        aggregated_heading_map = {}
-        for item_id, modified_xml, heading_map, start_time in results:
-            if modified_xml:
-                compressed = _compress_content(modified_xml)
-                save_or_update_translation(
-                    session=session,
-                    item_id=item_id,
-                    model_type=translation_model_type,
-                    qa_round=qa_round,
-                    content=compressed,
-                    qa_model=qa_model_name,
-                    start_time=start_time,
-                )
-            if heading_map:
-                aggregated_heading_map.update(heading_map)
 
         # Update Nav after each QA pass
         _translate_nav_items(

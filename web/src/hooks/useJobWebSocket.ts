@@ -27,6 +27,10 @@ export function useJobWebSocket(onProgress?: (jobId: string, current: number, to
       if (msg.type === 'job_list' || msg.type === 'status_change' || msg.type === 'progress') {
         queryClient.invalidateQueries({ queryKey: ['jobs'] })
       }
+      if (msg.type === 'status_change' || msg.type === 'progress') {
+        queryClient.invalidateQueries({ queryKey: ['availableTranslations'] })
+        queryClient.invalidateQueries({ queryKey: ['toc'] })
+      }
     }
 
     ws.onclose = () => {

@@ -122,35 +122,3 @@ def process_qa_document(content, glossary, llm_config, should_stop=None):
 
     modified_xml = serialize_xml(tree)
     return modified_xml, {}
-
-
-def run_qa_on_chapters(chapter_items, glossary, qa_config, threads):
-    """QA all chapters in parallel."""
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
-    results = []
-
-    def process_single(args):
-        item_id, content = args
-        modified, heading_map = process_qa_document(content, glossary, qa_config)
-        return (item_id, modified, heading_map)
-
-    if threads > 1:
-        with ThreadPoolExecutor(max_workers=threads) as executor:
-            futures = {
-                executor.submit(process_single, (item_id, content)): (item_id, content)
-                for item_id, content in chapter_items
-            }
-            for future in as_completed(futures):
-                try:
-                    result = future.result()
-                    results.append(result)
-                except Exception as e:
-                    item_id, _ = futures[future]
-                    print(f"Error processing item {item_id}: {e}")
-    else:
-        for item_id, content in chapter_items:
-            result = process_single((item_id, content))
-            results.append(result)
-
-    return results
